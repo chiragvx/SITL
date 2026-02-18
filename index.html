@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>NightHawk | SITL Validation Suite</title>
+    <link rel="stylesheet" href="style.css">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link
+        href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800&family=JetBrains+Mono:wght@400;600&display=swap"
+        rel="stylesheet">
+</head>
+
+<body>
+    <div id="app">
+        <!-- Main Simulation Viewport -->
+        <div class="viewport">
+            <canvas id="main-video-canvas"></canvas>
+            <!-- Hidden processing canvas for OpenCV -->
+            <canvas id="proc-canvas" style="display:none;"></canvas>
+        </div>
+
+        <!-- HUD Layer -->
+        <div class="hud-overlay">
+
+            <!-- Header: System Context -->
+            <header class="hud-header">
+                <div class="system-status">
+                    <div class="brand">NIGHTHAWK // V1.0</div>
+                    <div class="title">SITL VALIDATION SUITE</div>
+                    <div class="conn-indicators">
+                        <div class="indicator" id="mav-status">
+                            <span></span> MAVLINK
+                        </div>
+                        <div class="indicator" id="vid-status">
+                            <span></span> VIDEO FEED
+                        </div>
+                        <div class="indicator" id="track-status">
+                            <span></span> TRACKER
+                        </div>
+                    </div>
+                </div>
+
+                <div class="telemetry-stack">
+                    <div class="telemetry-card">
+                        <div class="tel-label">ALTITUDE</div>
+                        <div class="tel-value" id="val-alt">0.0</div><span class="tel-unit">m</span>
+                    </div>
+                    <div class="telemetry-card">
+                        <div class="tel-label">GROUND SPEED</div>
+                        <div class="tel-value" id="val-speed">0.0</div><span class="tel-unit">m/s</span>
+                    </div>
+                    <div class="telemetry-card">
+                        <div class="tel-label">EST. RANGE</div>
+                        <div class="tel-value" id="val-range">0.00</div><span class="tel-unit">m</span>
+                    </div>
+                </div>
+
+                <!-- PID Tuning Panel -->
+                <div class="pid-panel">
+                    <div class="brand">GUIDANCE TUNING (IBVS)</div>
+                    <div class="pid-row">
+                        <div class="pid-group">
+                            <span class="tel-label">X-POS</span>
+                            <div class="pid-values">
+                                <span>P: <em id="pid-lx-p">1.20</em></span>
+                                <span>I: <em id="pid-lx-i">0.05</em></span>
+                                <span>D: <em id="pid-lx-d">0.10</em></span>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="pid-row">
+                        <div class="pid-group">
+                            <span class="tel-label">Y-POS</span>
+                            <div class="pid-values">
+                                <span>P: <em id="pid-ly-p">1.20</em></span>
+                                <span>I: <em id="pid-ly-i">0.05</em></span>
+                                <span>D: <em id="pid-ly-d">0.10</em></span>
+                            </div>
+                        </div>
+                    </div>
+                    <canvas id="pid-chart" width="200" height="60"></canvas>
+
+                    <div class="sidebar-divider" style="margin: 12px 0 8px 0;"></div>
+
+                    <!-- Vision Tuning -->
+
+
+
+
+
+                </div>
+            </header>
+
+            <!-- Sidebar Controls -->
+            <aside class="hud-sidebar">
+                <button class="control-btn" id="btn-arm" title="ARM/DISARM">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                        stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                    </svg>
+                </button>
+                <button class="control-btn" id="btn-track" title="START TRACKING">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                        stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="12" cy="12" r="3" />
+                        <path d="M3 7V5a2 2 0 0 1 2-2h2" />
+                        <path d="M17 3h2a2 2 0 0 1 2 2v2" />
+                        <path d="M21 17v2a2 2 0 0 1-2 2h-2" />
+                        <path d="M7 21H5a2 2 0 0 1-2-2v-2" />
+                    </svg>
+                </button>
+                <button class="control-btn" id="btn-follow" title="IBVS FOLLOW">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                        stroke-linecap="round" stroke-linejoin="round">
+                        <polygon points="12 2 19 21 12 17 5 21 12 2" />
+                    </svg>
+                </button>
+                <button class="control-btn" id="btn-reset" title="RESET">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                        stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                        <path d="M3 3v5h5" />
+                    </svg>
+                </button>
+                <div class="sidebar-divider" style="height: 1px; background: var(--border); margin: 8px 0;"></div>
+                <button class="control-btn" id="btn-clear" title="CLEAR LOCK (X)">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                        stroke-linecap="round" stroke-linejoin="round">
+                        <line x1="18" y1="6" x2="6" y2="18"></line>
+                        <line x1="6" y1="6" x2="18" y2="18"></line>
+                    </svg>
+                </button>
+                <button class="control-btn" id="btn-bg-sub" title="MOG2 BG SUBTRACTION (B)">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                        stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path>
+                        <polyline points="22 4 12 14.01 9 11.01"></polyline>
+                    </svg>
+                </button>
+
+            </aside>
+
+            <!-- Footer: Logs & Tests -->
+            <footer class="hud-footer">
+                <div class="mission-log" id="log-container">
+                    <div class="log-entry"><span class="log-time">[13:50:00]</span> SYSTEM INITIALIZED</div>
+                    <div class="log-entry"><span class="log-time">[13:50:01]</span> WAITING FOR SITL MAVLINK...</div>
+                </div>
+
+                <div class="tests-panel">
+                    <div class="brand">TEST BATTERY</div>
+                    <div class="test-grid">
+                        <button class="btn-test" id="test-t1">T1: OCCLUSION</button>
+                        <button class="btn-test" id="test-t2">T2: JITTER</button>
+                        <button class="btn-test" id="test-t3">T3: AIRSPEED</button>
+                        <button class="btn-test" id="test-t4">T4: THERMAL</button>
+                    </div>
+                </div>
+            </footer>
+
+            <!-- Reticle -->
+            <div class="reticle"></div>
+        </div>
+    </div>
+
+    <!-- Scripts -->
+    <script async src="https://docs.opencv.org/4.5.4/opencv.js" type="text/javascript"></script>
+    <script type="module" src="main.js"></script>
+</body>
+
+</html>
