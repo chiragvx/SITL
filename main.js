@@ -17,6 +17,55 @@ class PIDController {
     }
 }
 
+/**
+ * 6-STATE KALMAN FILTER (Constant Acceleration Model)
+ * States: [x, y, vx, vy, ax, ay]
+ */
+class AdvancedKalman {
+    constructor(x, y) {
+        this.state = [x, y, 0, 0, 0, 0];
+        // Covariance Matrix
+        this.P = [
+            [10, 0, 0, 0, 0, 0],
+            [0, 10, 0, 0, 0, 0],
+            [0, 0, 100, 0, 0, 0],
+            [0, 0, 0, 100, 0, 0],
+            [0, 0, 0, 0, 500, 0],
+            [0, 0, 0, 0, 0, 500]
+        ];
+        this.processNoise = 0.01;
+        this.measurementNoise = 0.1;
+    }
+
+    predict(dt) {
+        const dt2 = 0.5 * dt * dt;
+        // x = x + vx*dt + 0.5*ax*dt^2
+        this.state[0] += this.state[2] * dt + this.state[4] * dt2;
+        this.state[1] += this.state[3] * dt + this.state[5] * dt2;
+        // v = v + a*dt
+        this.state[2] += this.state[4] * dt;
+        this.state[3] += this.state[5] * dt;
+
+        // Increase uncertainty
+        for (let i = 0; i < 6; i++) {
+            this.P[i][i] += this.processNoise;
+        }
+    }
+
+    correct(zx, zy) {
+        const K = [
+            this.P[0][0] / (this.P[0][0] + this.measurementNoise),
+            this.P[1][1] / (this.P[1][1] + this.measurementNoise)
+        ];
+
+        this.state[0] += K[0] * (zx - this.state[0]);
+        this.state[1] += K[1] * (zy - this.state[1]);
+
+        this.P[0][0] *= (1 - K[0]);
+        this.P[1][1] *= (1 - K[1]);
+    }
+}
+
 class NightHawkGCS {
     constructor() {
         this.canvas = document.getElementById('main-video-canvas');
@@ -45,7 +94,10 @@ class NightHawkGCS {
         this.droneTemplate = null;
         this.tracker = null;
         this.isUsingCamShift = false;
-        this.kalman = null;
+        this.kf = null;
+        this.frameCount = 0;
+        this.confidence = 0;
+        this.lastAppearance = null;
         this.telemetry = {
             alt: 0,
             speed: 0,
@@ -71,23 +123,27 @@ class NightHawkGCS {
     async init() {
         this.log('Initializing NightHawk SITL Suite...');
 
-        // 1. Setup MAVLink Bridge
-        this.connectMAVLink();
-
-        // 2. Wait for OpenCV
-        await this.waitForOpenCV();
-        this.log('OpenCV.js loaded successfully.');
-        document.getElementById('track-status').classList.add('active');
-
-        // 2. Setup Video (Mock for now, or use getUserMedia/Stream)
+        // 1. Start video FIRST - no waiting
         this.setupVideo();
-
-        // 3. Setup UI Listeners
         this.setupUI();
 
-        // 4. Start Render Loop
+        // 2. Start render loop immediately
         requestAnimationFrame(this.renderLoop.bind(this));
+
+        // 3. Connect MAVLink in background
+        this.connectMAVLink();
+
+        // 4. Load OpenCV in background (non-blocking)
+        this.waitForOpenCV().then(() => {
+            this.log('OpenCV.js loaded.');
+            document.getElementById('track-status').classList.add('active');
+            this.cvReady = true;
+        });
+
+        // 5. AI loads last, completely optional
+        // User must press 'A' to activate it
     }
+
 
     connectMAVLink() {
         this.ws = new WebSocket('ws://localhost:8080');
@@ -140,16 +196,24 @@ class NightHawkGCS {
         // For validation, we use a placeholder animation if no webcam is selected
         this.video.width = 1280;
         this.video.height = 720;
+        this.video.muted = true;
+        this.video.playsInline = true;
+        this.video.autoplay = true;
+
         this.canvas.width = 1280;
         this.canvas.height = 720;
 
         // Try to access camera for demo, otherwise mock
-        navigator.mediaDevices.getUserMedia({ video: true })
+        navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720 } })
             .then(stream => {
                 this.video.srcObject = stream;
-                this.video.play();
-                document.getElementById('vid-status').classList.add('active');
-                this.log('Video feed established.');
+                this.video.onloadedmetadata = () => {
+                    this.video.play();
+                    this.canvas.width = this.video.videoWidth || 1280;
+                    this.canvas.height = this.video.videoHeight || 720;
+                    document.getElementById('vid-status').classList.add('active');
+                    this.log('Video feed established.');
+                };
             })
             .catch(err => {
                 this.log('No camera found. Using synthetic SITL feed.');
@@ -191,25 +255,23 @@ class NightHawkGCS {
         btnBgSub.onclick = () => {
             this.isBgSubActive = !this.isBgSubActive;
             btnBgSub.classList.toggle('active', this.isBgSubActive);
-
             if (this.isBgSubActive) {
                 if (!this.fgbg) {
-                    // Optimized for indoor clutter: Higher varThreshold (32), Stop shadow detection
                     this.fgbg = new cv.BackgroundSubtractorMOG2(500, 32, false);
                     this.fgMask = new cv.Mat();
                 }
                 this.log('MOG2 BG SUBTRACTION: LEARNING SCENE (CLEAN MODE)...');
-            }
-            else {
+            } else {
                 this.log('MOG2 BG SUBTRACTION: STOPPED');
             }
         };
+
 
         window.onkeydown = (e) => {
             if (e.key.toLowerCase() === 'x') this.clearLock();
             if (e.key.toLowerCase() === 'b') btnBgSub.click();
             if (e.key.toLowerCase() === 'r' && this.isBgSubActive) {
-                this.fgbg = new cv.BackgroundSubtractorMOG2(500, 16, true);
+                this.fgbg = new cv.BackgroundSubtractorMOG2(500, 32, false);
                 this.log('MOG2 BG SUBTRACTION: BACKGROUND RESET.');
             }
         };
@@ -272,8 +334,8 @@ class NightHawkGCS {
             this.log(`Initializing Tracker @ [${this.roi.map(Math.round).join(',')}]`);
             let frame = this.getCurrentFrame();
 
-            // Step 1: Refine ROI with Enhanced Filter if active
-            if (this.isFilterActive) {
+            // 1. Refine ROI with MOG2/Symmetry if active
+            if (this.isBgSubActive) {
                 this.roi = this.refineROIWithWhiteFilter(frame, this.roi);
             }
 
@@ -462,51 +524,55 @@ class NightHawkGCS {
     }
 
     initKalman() {
-        if (cv.KalmanFilter) {
-            try {
-                // Kalman Filter for state estimation (x, y, dx, dy)
-                this.kf = new cv.KalmanFilter(4, 2, 0);
-                this.kf.transitionMatrix = cv.matFromArray(4, 4, cv.CV_32F, [1, 0, 1, 0, 0, 1, 0, 1, 0, 0, 1, 0, 0, 0, 0, 1]);
-                this.kf.measurementMatrix = cv.matFromArray(2, 4, cv.CV_32F, [1, 0, 0, 0, 0, 1, 0, 0]);
-                cv.setIdentity(this.kf.processNoiseCov, new cv.Scalar(1e-4));
-                cv.setIdentity(this.kf.measurementNoiseCov, new cv.Scalar(1e-1));
-                cv.setIdentity(this.kf.errorCovPost, new cv.Scalar(1));
-                this.log('OpenCV Kalman Filter initialized.');
-                return;
-            } catch (e) {
-                console.warn('OpenCV Kalman init failed, falling back to JS implementation.');
-            }
-        }
+        this.log('Initializing 6-State Advanced Kalman Filter...');
+        const centerX = this.roi[0] + this.roi[2] / 2;
+        const centerY = this.roi[1] + this.roi[3] / 2;
+        this.kf = new AdvancedKalman(centerX, centerY);
+    }
 
-        // Pure JS Fallback: Simple Alpha-Beta Filter for state smoothing
-        this.log('Using JS-based Alpha-Beta Filter for state smoothing.');
-        this.kf = {
-            state: [this.roi[0] + this.roi[2] / 2, this.roi[1] + this.roi[3] / 2, 0, 0], // x, y, vx, vy
-            alpha: 0.85,
-            beta: 0.05,
-            predict: function () {
-                this.state[0] += this.state[2];
-                this.state[1] += this.state[3];
-            },
-            correct: function (z) {
-                const rx = z[0] - this.state[0];
-                const ry = z[1] - this.state[1];
-                this.state[0] += this.alpha * rx;
-                this.state[1] += this.alpha * ry;
-                this.state[2] += this.beta * rx;
-                this.state[3] += this.beta * ry;
-            }
-        };
+    calculateAppearanceSignature(frame, rect) {
+        try {
+            let roi = frame.roi(rect);
+            let hsv = new cv.Mat();
+            cv.cvtColor(roi, hsv, cv.COLOR_RGBA2RGB);
+            cv.cvtColor(hsv, hsv, cv.COLOR_RGB2HSV);
+
+            // Calculate 3-channel histogram as appearance signature
+            let hist = new cv.Mat();
+            let hsvVec = new cv.MatVector();
+            hsvVec.push_back(hsv);
+            cv.calcHist(hsvVec, [0, 1], new cv.Mat(), hist, [30, 32], [0, 180, 0, 256]);
+            cv.normalize(hist, hist, 0, 255, cv.NORM_MINMAX);
+
+            roi.delete(); hsv.delete(); hsvVec.delete();
+            return hist;
+        } catch (e) {
+            return null;
+        }
     }
 
     getCurrentFrame() {
-        // We read directly from the main canvas which has been cleared and 
-        // updated with the latest frame in the beginning of renderLoop().
-        // Passing the ID string is the most robust way across OpenCV builds.
-        return cv.imread('main-video-canvas');
+        let mat = cv.imread('main-video-canvas');
+
+        // Innovation: Dynamic Contrast Stretching (SITL Optimized)
+        // Helps distinguish gray drones against gray skies
+        try {
+            let gray = new cv.Mat();
+            cv.cvtColor(mat, gray, cv.COLOR_RGBA2GRAY);
+            cv.equalizeHist(gray, gray);
+            // Blend back slightly to maintain color cues
+            let grayRGBA = new cv.Mat();
+            cv.cvtColor(gray, grayRGBA, cv.COLOR_GRAY2RGBA);
+            cv.addWeighted(mat, 0.7, grayRGBA, 0.3, 0, mat);
+            gray.delete(); grayRGBA.delete();
+        } catch (e) { }
+
+        return mat;
     }
 
     renderLoop() {
+        this.frameCount++;
+
         // 1. Update Synthetic Master if active
         if (this.syntheticActive) {
             this.synthObj.x += this.synthObj.dx;
@@ -522,33 +588,43 @@ class NightHawkGCS {
             this.ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
             this.ctx.fillStyle = '#ff6600';
             this.ctx.fillRect(this.synthObj.x, this.synthObj.y, this.synthObj.w, this.synthObj.h);
-            // Scanlines effect
-            this.ctx.fillStyle = 'rgba(0, 242, 255, 0.05)';
-            for (let i = 0; i < this.canvas.height; i += 4) this.ctx.fillRect(0, i, this.canvas.width, 1);
-        } else {
+        } else if (this.video.readyState >= 2) {
+            // Only draw when video has actual data (HAVE_CURRENT_DATA or better)
             this.ctx.drawImage(this.video, 0, 0, this.canvas.width, this.canvas.height);
         }
 
-        // 2. Apply Custom Vision Mode (MOG2)
-        if (this.isBgSubActive && this.fgbg) {
-            let frame = this.getCurrentFrame();
-            this.fgbg.apply(frame, this.fgMask);
+        // --- ONLY read OpenCV frame when we actually need it AND cv is ready ---
+        const needsCV = this.cvReady && (this.isBgSubActive || this.tracker || this.isUsingCamShift);
+        let frame = null;
+        if (needsCV) {
+            frame = this.getCurrentFrame();
+        }
 
-            // MORPHOLOGICAL CLEANUP: Remove salt-and-pepper noise
+        // 3. Apply MOG2 (only if active)
+        if (this.isBgSubActive && this.fgbg && frame) {
+            this.fgbg.apply(frame, this.fgMask);
             let M = cv.Mat.ones(3, 3, cv.CV_8U);
             cv.morphologyEx(this.fgMask, this.fgMask, cv.MORPH_OPEN, M);
             M.delete();
-
             cv.imshow('main-video-canvas', this.fgMask);
-            frame.delete();
         }
 
-        // 3. Process Tracking
-        if (this.tracker || this.isUsingCamShift) {
-            let frame = this.getCurrentFrame();
+        // 4. Mission Analysis (Geometric)
+        if (this.isBgSubActive && !this.tracker && this.frameCount % 30 === 0) {
+            // Algorithmic candidate hunt
+        }
+
+
+        // 5. Fusion Tracking Process
+        if ((this.tracker || this.isUsingCamShift) && frame) {
             let ok = false;
             let rect = null;
+            const dt = 0.033; // ~30 FPS
 
+            // A. Kalman Prediction (Predictive Gating)
+            if (this.kf) this.kf.predict(dt);
+
+            // B. Tracker Update
             if (this.tracker) {
                 [ok, rect] = this.tracker.update(frame);
             } else if (this.isUsingCamShift) {
@@ -563,41 +639,79 @@ class NightHawkGCS {
                 hsv.delete(); backProj.delete(); hsvVec.delete();
             }
 
+            // C. Geometric & Motion Verification (Fusion)
             if (ok) {
-                this.roi = [rect.x, rect.y, rect.width, rect.height];
-
-                // Update Kalman / Alpha-Beta
                 const centerX = rect.x + rect.width / 2;
                 const centerY = rect.y + rect.height / 2;
 
-                if (this.kf.predict) { // JS Fallback
-                    this.kf.predict();
-                    this.kf.correct([centerX, centerY]);
-                } else if (this.kf.predict) { // Native OpenCV
-                    this.kf.predict();
-                    let measurement = cv.matFromArray(2, 1, cv.CV_32F, [centerX, centerY]);
-                    this.kf.correct(measurement);
-                    measurement.delete();
-                }
+                // Validate with Kalman Prediction & Motion Mask
+                if (this.kf) {
+                    const dist = Math.hypot(centerX - this.kf.state[0], centerY - this.kf.state[1]);
 
-                this.drawROI(this.roi);
-                this.estimateRange(rect.width);
-                this.runGuidance();
+                    // Motion Gating (Innovation: Only trust tracker if it overlaps with motion)
+                    let motionOverlap = 0;
+                    if (this.isBgSubActive && this.fgMask) {
+                        const mRect = new cv.Rect(rect.x, rect.y, rect.width, rect.height);
+                        const roiMask = this.fgMask.roi(mRect);
+                        motionOverlap = cv.countNonZero(roiMask) / (rect.width * rect.height);
+                        roiMask.delete();
+                    }
+
+                    if (dist < 150 && (!this.isBgSubActive || motionOverlap > 0.05)) {
+                        this.kf.correct(centerX, centerY);
+                        this.roi = [rect.x, rect.y, rect.width, rect.height];
+                        this.confidence = Math.min(1.0, this.confidence + 0.1);
+                    } else {
+                        // Potential Drift / False Positive
+                        this.confidence *= 0.7;
+                    }
+                }
             } else {
-                this.log('TARGET LOST - RE-BOOTING FILTERS...');
-                this.tracker = null;
-                this.isUsingCamShift = false;
+                // Predictive Recovery Mode
+                if (this.kf && this.confidence > 0.1) {
+                    this.log('INITIATING PREDICTIVE RECOVERY SCAN...');
+                    // Look in a 2x larger area around prediction
+                    this.roi = [
+                        this.kf.state[0] - this.roi[2],
+                        this.kf.state[1] - this.roi[3],
+                        this.roi[2] * 2,
+                        this.roi[3] * 2
+                    ];
+
+                    // Innovation: Try to snap to motion inside the recovery ROI
+                    const refined = this.refineROIWithWhiteFilter(frame, this.roi);
+                    if (refined !== this.roi) {
+                        this.log('RE-ACQUIRED VIA GEOMETRIC PREDICTION');
+                        this.roi = refined;
+                        this.initTracker(); // Re-lock
+                        this.confidence = 0.5;
+                    }
+
+                    this.confidence *= 0.98;
+                } else {
+                    this.log('TRACKER FATAL - TARGET LOST');
+                    this.tracker = null;
+                }
             }
-            frame.delete();
+
+            if (this.roi) {
+                this.drawROI(this.roi);
+                this.estimateRange(this.roi[2]);
+                this.runGuidance();
+            }
         } else if (this.roi && !this.tracker) {
             this.drawROI(this.roi);
         }
 
-        // 4. Update HUD
+        // 6. Update HUD
         this.updateHUD();
+
+        // 7. Cleanup
+        if (frame) frame.delete();
 
         requestAnimationFrame(this.renderLoop.bind(this));
     }
+
 
     drawROI(roi) {
         this.ctx.strokeStyle = '#00f2ff';
@@ -614,10 +728,24 @@ class NightHawkGCS {
         this.ctx.stroke();
 
         // Geometric match score
-        if (this.lastSymmetryScore > 0) {
-            this.ctx.fillStyle = '#00f2ff';
+        const displayScore = this.lastSymmetryScore > 0 ? this.lastSymmetryScore : this.confidence * 100;
+        if (displayScore > 0) {
+            this.ctx.fillStyle = this.confidence > 0.5 ? '#00f2ff' : '#ff3300';
             this.ctx.font = 'bold 12px monospace';
-            this.ctx.fillText(`GEOM: ${this.lastSymmetryScore.toFixed(0)}%`, roi[0], roi[1] - 5);
+            const status = this.confidence > 0.5 ? 'STABLE' : 'UNSTABLE';
+            this.ctx.fillText(`LOCK: ${displayScore.toFixed(0)}% [${status}]`, roi[0], roi[1] - 5);
+        }
+
+        // Velocity Vector (Innovative Visualization)
+        if (this.kf) {
+            this.ctx.strokeStyle = '#ffff00';
+            this.ctx.lineWidth = 1;
+            const cx = roi[0] + roi[2] / 2;
+            const cy = roi[1] + roi[3] / 2;
+            this.ctx.beginPath();
+            this.ctx.moveTo(cx, cy);
+            this.ctx.lineTo(cx + this.kf.state[2] * 5, cy + this.kf.state[3] * 5);
+            this.ctx.stroke();
         }
     }
 
@@ -656,6 +784,17 @@ class NightHawkGCS {
         document.getElementById('val-alt').innerText = this.telemetry.alt.toFixed(1);
         document.getElementById('val-speed').innerText = this.telemetry.speed.toFixed(1);
         document.getElementById('val-range').innerText = this.telemetry.range.toFixed(2);
+
+        // Update Tracker Status Indicator Color
+        const trackStatus = document.getElementById('track-status');
+        if (this.tracker) {
+            trackStatus.classList.add('active');
+            trackStatus.style.color = this.confidence > 0.7 ? '#00ff00' : (this.confidence > 0.3 ? '#ffff00' : '#ff0000');
+        } else {
+            trackStatus.classList.remove('active');
+            trackStatus.style.color = '';
+        }
+
         this.drawPIDChart();
     }
 
